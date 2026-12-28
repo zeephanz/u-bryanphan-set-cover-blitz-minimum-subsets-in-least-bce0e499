@@ -1,150 +1,99 @@
-import os, sys, math
+import os, sys
 sys.setrecursionlimit(10000)
-# Deterministic perturbation factors for the repeated rarity-greedy passes.
-PERTURB_FACTORS=[math.exp(0.5*math.sin(i*12.9898)*math.cos(i*78.233)) for i in range(1024)]
-def solve_instance(U, masks, seed=0):
-    full0=(1<<U)-1; union=0
-    for m in masks: union|=m
-    if union!=full0: return -1
-    uncovered=full0; forced=0
-    while True:
-        masks=list(set(m&uncovered for m in masks if m&uncovered))
-        if not uncovered: return forced
-        masks.sort(key=lambda m:-m.bit_count()); kept=[]
-        for m in masks:
-            for k in kept:
-                if m&~k==0: break
-            else: kept.append(m)
-        masks=kept
-        # freq / essential
-        freq={}
-        only={}
-        for i,m in enumerate(masks):
-            x=m
-            while x:
-                b=x&-x; e=b.bit_length()-1
-                freq[e]=freq.get(e,0)+1; only[e]=i; x^=b
-        essential=set(only[e] for e,c in freq.items() if c==1)
-        if not essential: break
-        forced+=len(essential)
-        cov=0
-        for i in essential: cov|=masks[i]
-        uncovered&=~cov
-    # compact remap remaining elements, rare first
-    elems=[]
-    x=uncovered
-    while x:
-        b=x&-x; elems.append(b.bit_length()-1); x^=b
-    freq={e:0 for e in elems}
+
+def solve_one(U, masks):
+    full = (1 << U) - 1
+    masks = list({m for m in masks if m})
+    union = 0
+    for m in masks: union |= m
+    if union != full: return -1
+    # remove dominated sets (subset of another)
+    masks.sort(key=lambda m: -m.bit_count())
+    kept = []
     for m in masks:
-        y=m&uncovered
-        while y:
-            b=y&-y; freq[b.bit_length()-1]+=1; y^=b
-    elems.sort(key=lambda e:freq[e])
-    remap={e:i for i,e in enumerate(elems)}
-    n=len(elems); full=(1<<n)-1
-    ms=[]
-    for m in masks:
-        mm=0; y=m&uncovered
-        while y:
-            b=y&-y; mm|=1<<remap[b.bit_length()-1]; y^=b
-        if mm: ms.append(mm)
-    masks=ms
-    set_elems=[]
-    for m in masks:
-        els=[];x=m
-        while x:
-            b=x&-x; els.append(b.bit_length()-1); x^=b
-        set_elems.append(els)
-    elem_sets=[[] for _ in range(n)]
-    for i,els in enumerate(set_elems):
-        for e in els: elem_sets[e].append(i)
-    rarity=[1.0/len(elem_sets[e]) for e in range(n)]
-    rscore=[sum(rarity[e] for e in els) for els in set_elems]
-    by_elem=[]
-    for e in range(n):
-        lst=sorted(elem_sets[e],key=lambda i:-rscore[i])
-        by_elem.append([masks[i] for i in lst])
-    conflict=[0]*n
-    for e in range(n):
-        c=0
-        for m in by_elem[e]: c|=m
-        conflict[e]=c
-    maxsize=max(m.bit_count() for m in masks)
-    sizes=sorted((m.bit_count() for m in masks),reverse=True)
-    prefix=[0]
-    for s in sizes: prefix.append(prefix[-1]+s)
-    def greedy(weights):
-        scores=[sum(weights[e] for e in els) for els in set_elems]
-        unc=full; cnt=0
-        while unc:
-            i=max(range(len(masks)),key=scores.__getitem__)
-            m=masks[i]; cnt+=1; new=m&unc; unc&=~m
-            x=new
-            while x:
-                b=x&-x; e=b.bit_length()-1; we=weights[e]
-                for j in elem_sets[e]: scores[j]-=we
-                x^=b
+        if not any(m | k == k for k in kept):
+            kept.append(m)
+    masks = kept
+    # element -> sets covering it; block[e] = union of sets containing e
+    cover = [[] for _ in range(U)]
+    for i, m in enumerate(masks):
+        mm = m
+        while mm:
+            b = mm & -mm; cover[b.bit_length() - 1].append(i); mm ^= b
+    block = []
+    for e in range(U):
+        u = 0
+        for i in cover[e]: u |= masks[i]
+        block.append(u)
+    order = sorted(range(U), key=lambda e: len(cover[e]))
+    maxcov = max(m.bit_count() for m in masks)
+
+    for c in cover:
+        c.sort(key=lambda i: -masks[i].bit_count())
+    def packing(unc, cap=99):
+        cnt = 0; blocked = 0
+        for e in order:
+            bit = 1 << e
+            if unc & bit and not blocked & bit:
+                cnt += 1
+                if cnt > cap: return cnt
+                blocked |= block[e]
         return cnt
-    ub=min(greedy(rarity),greedy([1.0]*n))
-    for r in range(3):
-        w=[rarity[e]*PERTURB_FACTORS[(e*31+r*101+seed*7)&1023] for e in range(n)]
-        c=greedy(w)
-        if c<ub: ub=c
-    w0=[1.0/max(len(set_elems[i]) for i in elem_sets[e]) for e in range(n)]
-    best_sum=sum(w0)
-    for ord_e in (list(range(n)),list(range(n-1,-1,-1))):
-        ww=w0[:]; slack=[1.0-sum(ww[e] for e in els) for els in set_elems]
-        for e in ord_e:
-            d=min(slack[i] for i in elem_sets[e])
-            if d>0:
-                ww[e]+=d
-                for i in elem_sets[e]: slack[i]-=d
-        s=sum(ww)
-        if s>best_sum: best_sum=s
-    u=full; pack=0
-    while u:
-        e=(u&-u).bit_length()-1; pack+=1; u&=~conflict[e]
-    lb=max(pack,math.ceil(best_sum-1e-9),-(-n//maxsize))
-    if lb>=ub: return forced+ub
-    memo={}
-    by=by_elem; conf=conflict; pref=prefix
-    def dfs(unc,budget):
+
+    # greedy upper bound
+    unc = full; ub = 0
+    while unc:
+        m = max(masks, key=lambda m: (m & unc).bit_count())
+        unc &= ~m; ub += 1
+
+    failed = {}
+    def dfs(unc, k):
         if not unc: return True
-        if budget<=0: return False
-        bits=unc.bit_count()
-        if pref[budget]<bits: return False
-        u=unc; cnt=0
+        if k == 0: return False
+        if k == 1: return any(unc | m == m for m in masks)
+        if failed.get(unc, -1) >= k: return False
+        if (unc.bit_count() + maxcov - 1) // maxcov > k:
+            failed[unc] = k; return False
+        if packing(unc, k) > k:
+            failed[unc] = k; return False
+        # MRV: uncovered element with fewest covering sets
+        best_e = -1; best_c = None
+        u = unc
         while u:
-            cnt+=1
-            if cnt>budget: return False
-            u&=~conf[(u&-u).bit_length()-1]
-        prev=memo.get(unc,-1)
-        if prev>=budget: return False
-        e=(unc&-unc).bit_length()-1
-        thresh=bits-pref[budget-1]
-        for m in by[e]:
-            if thresh>1 and (m&unc).bit_count()<thresh: continue
-            if dfs(unc&~m,budget-1): return True
-        if budget>prev: memo[unc]=budget
+            b = u & -u; e = b.bit_length() - 1; u ^= b
+            c = cover[e]
+            if best_c is None or len(c) < len(best_c):
+                best_e = e; best_c = c
+                if len(c) <= 1: break
+        cands = sorted(best_c, key=lambda i: -(masks[i] & unc).bit_count())
+        seen = []
+        for i in cands:
+            mi = masks[i] & unc
+            if any(mi | s == s for s in seen): continue
+            seen.append(mi)
+            if dfs(unc & ~masks[i], k - 1): return True
+        if failed.get(unc, -1) < k: failed[unc] = k
         return False
-    for k in range(lb,ub):
-        if dfs(full,k): return forced+k
-    return forced+ub
+
+    for k in range(packing(full), ub):
+        if dfs(full, k): return k
+    return ub
+
 def main():
-    inp=os.environ.get('MAKEFUN_INPUT_DIR','/input'); outp=os.environ.get('MAKEFUN_OUTPUT_DIR','/output')
-    name=os.listdir(inp)[0]; data=open(os.path.join(inp,name),'rb').read()
-    it=iter(map(int,data.split()))
-    try: T=next(it)
-    except StopIteration: T=0
-    ans=[]
-    for idx in range(T):
-        U=next(it);M=next(it);masks=[]
-        for _ in range(M):
-            k=next(it);m=0
-            for _ in range(k): m|=1<<next(it)
-            masks.append(m)
-        ans.append(str(solve_instance(U,masks,idx)))
-    os.makedirs(outp,exist_ok=True)
-    open(os.path.join(outp,name[:-2]+'out'),'w').write('\n'.join(ans)+('\n' if ans else ''))
-if __name__=='__main__': main()
+    name = os.listdir('/input')[0]
+    data = list(map(int, open('/input/' + name, 'rb').read().split()))
+    out = []
+    if data:
+        t = data[0]; p = 1
+        for _ in range(t):
+            U, M = data[p], data[p + 1]; p += 2
+            masks = []
+            for _ in range(M):
+                k = data[p]; p += 1; m = 0
+                for e in data[p:p + k]: m |= 1 << e
+                p += k; masks.append(m)
+            out.append(str(solve_one(U, masks)))
+    with open('/output/' + name[:-3] + '.out', 'w') as f:
+        f.write('\n'.join(out) + ('\n' if out else ''))
+
+main()
